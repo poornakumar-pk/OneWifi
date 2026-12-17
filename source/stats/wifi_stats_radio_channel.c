@@ -969,18 +969,18 @@ int execute_radio_channel_api(wifi_mon_collector_element_t *c_elem, wifi_monitor
         if (args->channel_list.num_channels == 0) {
             return RETURN_ERR;
         }
-        // dont run offchan scan if device current using dfs channel
+        // RDKB-68470: off channel scan must also run while the radio operates on a DFS
+        // channel, so there is no early return here.
         if (radioOperation->band == WIFI_FREQUENCY_5L_BAND ||
             radioOperation->band == WIFI_FREQUENCY_5H_BAND ||
             radioOperation->band == WIFI_FREQUENCY_5_BAND) {
-            if (is_5g_20M_channel_in_dfs(radioOperation->channel) ||
-                radioOperation->channelWidth == WIFI_CHANNELBANDWIDTH_160MHZ) {
-                wifi_util_dbg_print(WIFI_MON,
-                    "%s:%d  off channel scan not executed duo to DFS channel in use for radio "
-                    "index %d\n",
-                    __func__, __LINE__, args->radio_index);
-                return RETURN_OK;
-            }
+            wifi_util_dbg_print(WIFI_MON,
+                "%s:%d off channel scan proceeding for radio index %d: home channel %u width %d "
+                "dfs_home_chan %d requested_channels %u\n",
+                __func__, __LINE__, args->radio_index, radioOperation->channel,
+                radioOperation->channelWidth,
+                is_5g_20M_channel_in_dfs(radioOperation->channel),
+                args->channel_list.num_channels);
         }
         // Fill on-channel scan list
         if (get_on_channel_scan_list(radioOperation->band, radioOperation->channelWidth,
@@ -1027,6 +1027,12 @@ int execute_radio_channel_api(wifi_mon_collector_element_t *c_elem, wifi_monitor
                 updated_channels[new_num_channels++] = args->channel_list.channels_list[i];
             }
         }
+        wifi_util_dbg_print(WIFI_MON,
+            "%s:%d off channel scan filter radio index %d: requested %u, on-chan %d, nop/cac %u, "
+            "remaining %d, last_scanned %d\n",
+            __func__, __LINE__, args->radio_index, args->channel_list.num_channels,
+            onchan_num_channels, nop_chan_count, new_num_channels,
+            mon_data->last_scanned_channel[args->radio_index]);
         channels[0] = updated_channels[0];
         for (i = 0; i < new_num_channels; i++) {
             if (mon_data->last_scanned_channel[args->radio_index] ==
@@ -1041,6 +1047,9 @@ int execute_radio_channel_api(wifi_mon_collector_element_t *c_elem, wifi_monitor
             }
             num_channels = 1;
             mon_data->last_scanned_channel[args->radio_index] = channels[0];
+            wifi_util_dbg_print(WIFI_MON,
+                "%s:%d off channel scan next channel %d for radio index %d\n", __func__, __LINE__,
+                channels[0], args->radio_index);
     }
 
     if (num_channels == 0) {
