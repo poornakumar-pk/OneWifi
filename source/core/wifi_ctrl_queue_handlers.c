@@ -3506,6 +3506,49 @@ static int reset_radio_operating_parameters(void *args)
     return RETURN_OK;
 }
 
+/* radarDetected holds "channel,width,timestamp" entries separated by ';', or " " when empty */
+static bool radar_history_remove(char *history, const char *entry)
+{
+    size_t entry_len = strlen(entry);
+    char *pos = history;
+
+    while (*pos != '\0') {
+        char *end = strchr(pos, ';');
+        size_t len = (end != NULL) ? (size_t)(end - pos) : strlen(pos);
+
+        if (len == entry_len && strncmp(pos, entry, len) == 0) {
+            if (end != NULL) {
+                memmove(pos, end + 1, strlen(end + 1) + 1);
+            } else if (pos != history) {
+                pos[-1] = '\0';
+            } else {
+                *pos = '\0';
+            }
+            return true;
+        }
+
+        if (end == NULL) {
+            break;
+        }
+        pos = end + 1;
+    }
+
+    return false;
+}
+
+static bool radar_history_append(char *history, size_t size, const char *entry)
+{
+    bool is_empty = (history[0] == '\0') || (strcmp(history, " ") == 0);
+    size_t used = is_empty ? 0 : strlen(history);
+
+    if (used + (is_empty ? 0 : 1) + strlen(entry) + 1 > size) {
+        return false;
+    }
+
+    snprintf(history + used, size - used, "%s%s", is_empty ? "" : ";", entry);
+    return true;
+}
+
 int update_db_radar_detected(int radio_index, char *radar_detected_ch_time)
 {
     wifi_radio_operationParam_t *radio_params = NULL;
@@ -3517,24 +3560,15 @@ int update_db_radar_detected(int radio_index, char *radar_detected_ch_time)
         wifi_util_error_print(WIFI_CTRL, "%s: invalid radio_index %d\n", __FUNCTION__, radio_index);
         return RETURN_ERR;
     }
-    char *pos_ch_radar_time = strstr(radio_params->radarDetected, radar_detected_ch_time);
-    size_t len_ch_radar_time = strlen(radar_detected_ch_time);
-    if( strlen(radio_params->radarDetected) == len_ch_radar_time ){
-        strncpy(radio_params->radarDetected, " ", sizeof(radio_params->radarDetected));
-        wifi_util_info_print(WIFI_CTRL,"%s:%d radarDetected:%s. \n",__FUNCTION__, __LINE__, radio_params->radarDetected);
-        return RETURN_OK;
-    }
 
-    if(pos_ch_radar_time) {
-        pthread_mutex_lock(&g_wifidb->data_cache_lock);
-        memmove(radio_params->radarDetected, pos_ch_radar_time + len_ch_radar_time + 1, strlen(radio_params->radarDetected) + 1);
-        pthread_mutex_unlock(&g_wifidb->data_cache_lock);
-    }
-    wifi_util_info_print(WIFI_CTRL,"%s: radarDetected:%s. \n",__FUNCTION__, radio_params->radarDetected);
-
-    if(strlen(radio_params->radarDetected) == 0) {
+    pthread_mutex_lock(&g_wifidb->data_cache_lock);
+    radar_history_remove(radio_params->radarDetected, radar_detected_ch_time);
+    if (radio_params->radarDetected[0] == '\0') {
         strncpy(radio_params->radarDetected, " ", sizeof(radio_params->radarDetected));
     }
+    pthread_mutex_unlock(&g_wifidb->data_cache_lock);
+    wifi_util_info_print(WIFI_CTRL, "%s:%d [DFS-160MHZ] radio:%d radar entry:%s removed, radarDetected:%s\n",
+        __FUNCTION__, __LINE__, radio_index, radar_detected_ch_time, radio_params->radarDetected);
 
     return RETURN_OK;
 }
@@ -3558,7 +3592,7 @@ int dfs_nop_start_timer(void *args)
     memset(&radio_channel_param, 0, sizeof(radio_channel_param));
 
     char *str_r, *radar_detected_ch_time;
-    char radarDetected_temp[128];
+    char radarDetected_temp[sizeof(radio_params->radarDetected)];
     strncpy(radarDetected_temp, radio_params->radarDetected, sizeof(radarDetected_temp));
 
     radarDetected_temp[sizeof(radarDetected_temp) - 1] = '\0';
@@ -3874,14 +3908,16 @@ void process_channel_change_event(wifi_channel_change_event_t *ch_chg, bool is_n
                 l_radio->radarInfo.timestamp = (dfs_timer_secs == 0) ? (long int) time_now : (long int) (time_now - (radio_params->DFSTimer - dfs_timer_secs));
 
                 if(!is_nop_start_reboot) {
+                    char radar_entry[32];
+                    bool is_saved;
+
+                    snprintf(radar_entry, sizeof(radar_entry), "%d,%x,%lld", l_radio->radarInfo.last_channel, ch_chg->channelWidth, (long long)l_radio->radarInfo.timestamp);
                     pthread_mutex_lock(&g_wifidb->data_cache_lock);
-                    if( !strcmp(radio_params->radarDetected, " ") ) {
-                        snprintf(radio_params->radarDetected, sizeof(radio_params->radarDetected), "%d,%x,%lld", l_radio->radarInfo.last_channel, ch_chg->channelWidth, l_radio->radarInfo.timestamp);
-                    } else {
-                        int len = strlen(radio_params->radarDetected);
-                        snprintf(radio_params->radarDetected + len, sizeof(radio_params->radarDetected) - len, ";%d,%x,%lld", l_radio->radarInfo.last_channel, ch_chg->channelWidth, l_radio->radarInfo.timestamp);
-                    }
+                    is_saved = radar_history_append(radio_params->radarDetected, sizeof(radio_params->radarDetected), radar_entry);
                     pthread_mutex_unlock(&g_wifidb->data_cache_lock);
+                    if (!is_saved) {
+                        wifi_util_error_print(WIFI_CTRL, "%s:%d [DFS-160MHZ] radarDetected is full, entry:%s is not saved\n", __func__, __LINE__, radar_entry);
+                    }
                 }
 
                 for(channel_index = 0; channel_index < sizeof(temp_ch_list_5g)/sizeof(int); channel_index++) {
@@ -3913,7 +3949,7 @@ void process_channel_change_event(wifi_channel_change_event_t *ch_chg, bool is_n
                 }
                 if (strcmp(radio_params->radarDetected, " ")) {
                     char *str_re, *radar_detected_ch_time;
-                    char radarDetected_temp[128];
+                    char radarDetected_temp[sizeof(radio_params->radarDetected)];
                     unsigned int ch_temp;
 
                     strncpy(radarDetected_temp, radio_params->radarDetected, sizeof(radarDetected_temp));
@@ -4001,6 +4037,14 @@ void process_channel_change_event(wifi_channel_change_event_t *ch_chg, bool is_n
                             __func__, __LINE__, ch_chg->channel);
                     } else {
                         radio_params->channel_map[j].ch_state = chan_state;
+                        if (ch_chg->sub_event == WIFI_EVENT_RADAR_DETECTED ||
+                            ch_chg->sub_event == WIFI_EVENT_RADAR_NOP_FINISHED) {
+                            wifi_util_info_print(WIFI_CTRL,
+                                "%s:%d [DFS-160MHZ] radio:%d ch:%d state:%d (event ch:%d width:0x%x sub_event:%d)\n",
+                                __func__, __LINE__, ch_chg->radioIndex,
+                                radio_capab.channel_list[0].channels_list[j], chan_state,
+                                ch_chg->channel, ch_chg->channelWidth, ch_chg->sub_event);
+                        }
                     }
                 }
                 break;
